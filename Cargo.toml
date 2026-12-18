@@ -1,0 +1,17 @@
+[package]
+name = "gtavi-minimap-speedometer"
+version = "1.0.0"
+edition = "2024"
+description = "100% native RetainedUI minimap speedometer for GTA VI (1.0.2.1)"
+license = "MIT"
+repository = "https://github.com/nvianin/GTA-VI-Minimap-Speedometer"
+
+[lib]
+name = "gtavi_minimap_speedometer"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
