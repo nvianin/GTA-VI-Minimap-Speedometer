@@ -174,7 +174,7 @@ fn find_game_image_base() -> (usize, usize) {
 
 unsafe extern "system" fn worker_main(_param: *mut c_void) -> u32 {
     init_log_file();
-    log_line("[SPEEDO] Standalone 100% Native RetainedUI speedometer v1.0.1 initializing...");
+    log_line("[SPEEDO] Standalone 100% Native RetainedUI speedometer v1.0.2 initializing...");
 
     let mut base = 0usize;
     let mut img_size = 0usize;

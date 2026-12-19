@@ -53,7 +53,8 @@ const OFF_WIDGET_VISIBLE: usize = 0x0154;
 const OFF_SP_CHILDREN_COUNT: usize = 0x016C;
 const OFF_SP_CHILDREN_ARR: usize = 0x0170;
 
-const JOAAT_PAN_ARROW: u32 = 0x20D9_E1F5;
+const JOAAT_PAN_ARROW: u32 = 0x20D9_E1F5;       // joaat("pan_arrow")
+const JOAAT_PAN_ARROW_MIXED: u32 = 0xD125_8796; // joaat("PAN_Arrow")
 
 const RVA_MEASUREMENT_SYSTEM: usize = 0x08FD_C7F4; // 1 = Metric (km/h), 2 = Imperial (mph)
 
@@ -678,23 +679,33 @@ unsafe fn resolve_pan_arrow<const N: usize>(
     if !is_canon_ptr(sp) || !rc.is_readable(sp + OFF_SP_CHILDREN_COUNT, 16) {
         return None;
     }
-    let count = unsafe { *((sp + OFF_SP_CHILDREN_COUNT) as *const u32) };
+    let count = (unsafe { *((sp + OFF_SP_CHILDREN_COUNT) as *const u32) } as usize).min(16);
     if count < 2 {
         return None;
     }
     let arr = unsafe { *((sp + OFF_SP_CHILDREN_ARR) as *const usize) };
-    if !is_canon_ptr(arr) || !rc.is_readable(arr, 16) {
+    if !is_canon_ptr(arr) || !rc.is_readable(arr, count * 8) {
         return None;
     }
-    let arrow = unsafe { *(arr as *const usize) };
-    if !is_canon_ptr(arrow) || !rc.is_readable(arrow + OFF_WIDGET_NAME_HASH, 0x28) {
-        return None;
+    for i in 0..count {
+        let child = unsafe { *((arr + i * 8) as *const usize) };
+        if child == txt_alt || !is_canon_ptr(child) || !rc.is_readable(child + OFF_WIDGET_NAME_HASH, 0x28) {
+            continue;
+        }
+        let h = unsafe { *((child + OFF_WIDGET_NAME_HASH) as *const u32) };
+        if h == JOAAT_PAN_ARROW || h == JOAAT_PAN_ARROW_MIXED {
+            return Some((sp, child));
+        }
     }
-    let name_hash = unsafe { *((arrow + OFF_WIDGET_NAME_HASH) as *const u32) };
-    if name_hash != JOAAT_PAN_ARROW {
-        return None;
+    if count == 2 {
+        for i in 0..2 {
+            let child = unsafe { *((arr + i * 8) as *const usize) };
+            if child != txt_alt && is_canon_ptr(child) && rc.is_readable(child + OFF_WIDGET_153, 8) {
+                return Some((sp, child));
+            }
+        }
     }
-    Some((sp, arrow))
+    None
 }
 
 #[inline]
@@ -852,7 +863,10 @@ unsafe extern "C" fn hk_update_altimeter(cm: usize) {
         unsafe { set_vp_hidden(vp, 1) };
 
         if let Some((_, arrow)) = arrow_pair {
-            unsafe { set_vis(arrow, 0) };
+            unsafe {
+                *((arrow + OFF_WIDGET_153) as *mut u8) = 0;
+                set_vis(arrow, 0);
+            }
         }
 
         let is_metric = unsafe { read_is_metric_fast(base, &mut rc) };

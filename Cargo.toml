@@ -1,6 +1,6 @@
 [package]
 name = "gtavi-minimap-speedometer"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "100% native RetainedUI minimap speedometer for GTA VI (1.0.2.1)"
 license = "MIT"
