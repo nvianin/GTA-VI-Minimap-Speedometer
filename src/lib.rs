@@ -57,7 +57,6 @@ unsafe extern "system" {
         flags: u32,
         tid: *mut u32,
     ) -> usize;
-    fn WaitForSingleObject(handle: usize, ms: u32) -> u32;
     fn CloseHandle(handle: usize) -> i32;
     fn GetCurrentProcessId() -> u32;
     fn GetModuleFileNameW(hmodule: usize, buf: *mut u16, size: u32) -> u32;
@@ -70,6 +69,7 @@ unsafe extern "system" {
 static SELF_HMOD: AtomicUsize = AtomicUsize::new(0);
 static WORKER_THREAD: AtomicUsize = AtomicUsize::new(0);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static WORKER_DONE: AtomicBool = AtomicBool::new(false);
 static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
 
 #[inline]
@@ -130,19 +130,19 @@ fn verify_gtavi_module(base: usize, size: usize) -> bool {
         || (rect_val >= base && rect_val < base.saturating_add(size) && rc.is_readable(rect_val, 16));
     let tick_ok = tick_val == base + RVA_MINIMAP_TICK_ORIG
         || (tick_val >= base && tick_val < base.saturating_add(size) && rc.is_readable(tick_val, 16));
-    rect_ok && tick_ok
+    rect_ok && tick_ok && telemetry::verify_e8_site(base)
 }
 
-fn find_game_image_base() -> usize {
+fn find_game_image_base() -> (usize, usize) {
     let pid = unsafe { GetCurrentProcessId() };
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) };
     if snap == 0 || snap == INVALID_HANDLE_VALUE {
-        return 0;
+        return (0, 0);
     }
     let mut me: ModuleEntry32W = unsafe { std::mem::zeroed() };
     me.dw_size = std::mem::size_of::<ModuleEntry32W>() as u32;
 
-    let mut found = 0usize;
+    let mut found = (0usize, 0usize);
     if unsafe { Module32FirstW(snap, &mut me) } != 0 {
         loop {
             let base = me.mod_base_addr as usize;
@@ -157,7 +157,7 @@ fn find_game_image_base() -> usize {
                 || name.eq_ignore_ascii_case("game_scarlett_master.exe")
                 || name.to_ascii_lowercase().contains("gta");
             if (name_match || size >= 0x0800_0000) && verify_gtavi_module(base, size) {
-                found = base;
+                found = (base, size);
                 log_line(&format!(
                     "[SPEEDO] Bound GTA VI module '{name}' @ {base:#x} (size={size:#x})"
                 ));
@@ -174,15 +174,19 @@ fn find_game_image_base() -> usize {
 
 unsafe extern "system" fn worker_main(_param: *mut c_void) -> u32 {
     init_log_file();
-    log_line("[SPEEDO] Standalone 100% Native RetainedUI speedometer initializing...");
+    log_line("[SPEEDO] Standalone 100% Native RetainedUI speedometer v1.0.1 initializing...");
 
     let mut base = 0usize;
+    let mut img_size = 0usize;
     for _ in 0..300 {
         if SHUTDOWN.load(Ordering::Acquire) {
+            WORKER_DONE.store(true, Ordering::Release);
             return 0;
         }
-        base = find_game_image_base();
-        if base != 0 {
+        let (b, sz) = find_game_image_base();
+        if b != 0 {
+            base = b;
+            img_size = sz;
             break;
         }
         unsafe { Sleep(100) };
@@ -190,19 +194,22 @@ unsafe extern "system" fn worker_main(_param: *mut c_void) -> u32 {
 
     if base == 0 {
         log_line("[SPEEDO] Timed out waiting for GTA VI module image");
+        WORKER_DONE.store(true, Ordering::Release);
         return 0;
     }
 
+    telemetry::set_game_image_size(img_size);
     let n_nat = telemetry::init_natives(base);
     log_line(&format!("[SPEEDO] Resolved {n_nat} native handlers via .pdata"));
     telemetry::install_hooks(base);
 
     while !SHUTDOWN.load(Ordering::Acquire) {
-        unsafe { Sleep(100) };
+        unsafe { Sleep(50) };
     }
 
     telemetry::restore_hooks(true);
     log_line("[SPEEDO] Shutdown complete");
+    WORKER_DONE.store(true, Ordering::Release);
     0
 }
 
@@ -216,6 +223,7 @@ pub extern "system" fn DllMain(
         DLL_PROCESS_ATTACH => {
             SELF_HMOD.store(hinst_dll, Ordering::Release);
             SHUTDOWN.store(false, Ordering::Release);
+            WORKER_DONE.store(false, Ordering::Release);
             unsafe { DisableThreadLibraryCalls(hinst_dll) };
             let th = unsafe {
                 CreateThread(
@@ -229,21 +237,27 @@ pub extern "system" fn DllMain(
             };
             if th != 0 {
                 WORKER_THREAD.store(th, Ordering::Release);
+            } else {
+                WORKER_DONE.store(true, Ordering::Release);
             }
             1
         }
         DLL_PROCESS_DETACH => {
             SHUTDOWN.store(true, Ordering::Release);
             let th = WORKER_THREAD.swap(0, Ordering::AcqRel);
-            if th != 0 {
-                if lp_reserved.is_null() {
-                    unsafe { WaitForSingleObject(th, 1500) };
-                } else {
-                    telemetry::restore_hooks(false);
+            if lp_reserved.is_null() {
+                for _ in 0..100 {
+                    if WORKER_DONE.load(Ordering::Acquire) {
+                        break;
+                    }
+                    unsafe { Sleep(5) };
                 }
-                unsafe { CloseHandle(th) };
             } else {
-                telemetry::restore_hooks(false);
+                // Process exit: avoid VirtualProtect under Loader Lock; atomically disarm near-cave only.
+                telemetry::disarm_cave_on_exit();
+            }
+            if th != 0 {
+                unsafe { CloseHandle(th) };
             }
             1
         }

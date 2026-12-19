@@ -12,7 +12,19 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 // 1. VERIFIED GTA VI 1.0.2.1 RVAs, OFFSETS & NATIVE HASHES
 // =========================================================================
 
-const GAME_IMAGE_SPAN: usize = 0x0C00_0000;
+const DEFAULT_GAME_IMAGE_SPAN: usize = 0x0B06_D000;
+static GAME_IMAGE_SIZE: AtomicUsize = AtomicUsize::new(DEFAULT_GAME_IMAGE_SPAN);
+
+pub(crate) fn set_game_image_size(size: usize) {
+    if size >= 0x0700_0000 {
+        GAME_IMAGE_SIZE.store(size, Ordering::Release);
+    }
+}
+
+#[inline]
+fn game_image_span() -> usize {
+    GAME_IMAGE_SIZE.load(Ordering::Relaxed)
+}
 
 const RVA_MINIMAP_VT_TICK_SLOT: usize = 0x0619_EC68; // CMinimap::vt[+0xC8] (.rdata)
 const RVA_MINIMAP_TICK_ORIG: usize = 0x00B8_3EC0;
@@ -161,7 +173,7 @@ impl<const N: usize> RegionCache<N> {
 
     #[inline]
     pub(crate) fn is_readable(&mut self, addr: usize, size: usize) -> bool {
-        if addr < 0x10000 || addr > 0x7FFF_FFFF_FFFF {
+        if addr < 0x10000 || addr > 0x7FFF_FFFF_FFFF || size == 0 {
             return false;
         }
         let Some(req_end) = addr.checked_add(size) else {
@@ -175,17 +187,28 @@ impl<const N: usize> RegionCache<N> {
         let Some((b, e)) = query_readable_region(addr) else {
             return false;
         };
-        if req_end > e {
-            return false;
+        if req_end <= e {
+            let cb = b.max(addr & !0xFFFF);
+            let ce = e.min(cb.saturating_add(0x10000).max(req_end));
+            if self.len < N {
+                self.slots[self.len] = (cb, ce);
+                self.len += 1;
+            } else {
+                self.slots[self.next] = (cb, ce);
+                self.next = (self.next + 1) % N;
+            }
+            return true;
         }
-        let cb = b.max(addr & !0xFFFF);
-        let ce = e.min(cb.saturating_add(0x10000).max(req_end));
-        if self.len < N {
-            self.slots[self.len] = (cb, ce);
-            self.len += 1;
-        } else {
-            self.slots[self.next] = (cb, ce);
-            self.next = (self.next + 1) % N;
+        // Multi-region span (e.g. `.text` split by another mod's VirtualProtect page): walk adjacent regions
+        let mut cur = e;
+        while cur < req_end {
+            let Some((_, next_e)) = query_readable_region(cur) else {
+                return false;
+            };
+            if next_e <= cur {
+                return false;
+            }
+            cur = next_e;
         }
         true
     }
@@ -226,12 +249,12 @@ fn is_canon_ptr(p: usize) -> bool {
 
 #[inline]
 fn is_valid_heap_ptr(ptr: usize, base: usize) -> bool {
-    is_canon_ptr(ptr) && (ptr < base || ptr >= base.saturating_add(GAME_IMAGE_SPAN))
+    is_canon_ptr(ptr) && (ptr < base || ptr >= base.saturating_add(game_image_span()))
 }
 
 #[inline]
 fn is_valid_image_vtbl(vtbl: usize, base: usize) -> bool {
-    vtbl >= base && vtbl < base.saturating_add(GAME_IMAGE_SPAN) && (vtbl & 7) == 0
+    vtbl >= base && vtbl < base.saturating_add(game_image_span()) && (vtbl & 7) == 0
 }
 
 // =========================================================================
@@ -538,7 +561,6 @@ unsafe fn is_in_transition() -> bool {
 type MinimapFn = unsafe extern "C" fn(usize);
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
-static C_MINIMAP_PTR: AtomicUsize = AtomicUsize::new(0);
 
 static HOOK_VT_OK: AtomicBool = AtomicBool::new(false);
 static ORIG_VT_C8: AtomicUsize = AtomicUsize::new(0);
@@ -564,7 +586,6 @@ static LAST_SENT_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 
 static LAST_GTIME_MS: AtomicU32 = AtomicU32::new(0);
 static LAST_GTIME_ADV_WALL_MS: AtomicU64 = AtomicU64::new(0);
-static GAME_TIME_PAUSED: AtomicBool = AtomicBool::new(false);
 
 static RADAR_HIDDEN_CACHED: AtomicBool = AtomicBool::new(false);
 static TICK_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -704,10 +725,6 @@ unsafe extern "C" fn hk_minimap_tick(cm: usize) {
     let _guard = InFlightGuard::enter();
     let mut rc = RegionCache::<8>::new();
     let base = GAME_BASE.load(Ordering::Acquire);
-
-    if is_canon_ptr(cm) && rc.is_readable(cm, 0x300) {
-        C_MINIMAP_PTR.store(cm, Ordering::Release);
-    }
 
     if !crate::is_shutting_down() && is_canon_ptr(base) {
         unsafe { tick_on_game_thread(base) };
@@ -949,28 +966,62 @@ fn alloc_near_2gb_cave(base: usize, site_addr: usize) -> usize {
     0
 }
 
-fn patch_text_5(addr: usize, expected: Option<&[u8; 5]>, bytes: &[u8; 5]) -> bool {
+pub(crate) fn verify_e8_site(base: usize) -> bool {
+    let site_addr = base + RVA_MINIMAP_E8_UPDATE_ALT;
     let mut rc = RegionCache::<4>::new();
-    if !rc.is_readable(addr, 5) {
+    if !rc.is_readable(site_addr, 5) {
         return false;
     }
-    if let Some(exp) = expected {
-        let cur = unsafe { std::slice::from_raw_parts(addr as *const u8, 5) };
-        if cur != exp {
-            return false;
+    let cur = unsafe { *(site_addr as *const [u8; 5]) };
+    if cur == ORIG_E8_BYTES {
+        return true;
+    }
+    if cur[0] == 0xE8 {
+        let existing_rel = i32::from_le_bytes([cur[1], cur[2], cur[3], cur[4]]) as isize;
+        let existing_target = (site_addr + 5).wrapping_add_signed(existing_rel);
+        if is_canon_ptr(existing_target)
+            && rc.is_readable(existing_target, 0x60)
+            && unsafe { *((existing_target + OFF_CAVE_MAGIC) as *const u64) } == CAVE_MAGIC
+        {
+            return true;
         }
     }
-    let mut old_prot = 0u32;
-    if unsafe { VirtualProtect(addr as *mut c_void, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) } == 0 {
+    false
+}
+
+fn patch_text_5(addr: usize, expected: Option<&[u8; 5]>, bytes: &[u8; 5]) -> bool {
+    let mut rc = RegionCache::<4>::new();
+    let qword_addr = addr & !7;
+    let byte_off = addr - qword_addr;
+    if byte_off + 5 > 8 || !rc.is_readable(qword_addr, 8) {
         return false;
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, 5);
-        let _ = FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, 5);
-        let mut dummy = 0u32;
-        let _ = VirtualProtect(addr as *mut c_void, 5, old_prot, &mut dummy);
+    let mut old_prot = 0u32;
+    if unsafe { VirtualProtect(qword_addr as *mut c_void, 8, PAGE_EXECUTE_READWRITE, &mut old_prot) } == 0 {
+        return false;
     }
-    true
+    let ok = unsafe {
+        let slot = &*(qword_addr as *const AtomicU64);
+        let cur_q = slot.load(Ordering::Acquire);
+        let mut cur_bytes = cur_q.to_le_bytes();
+        if let Some(exp) = expected {
+            if &cur_bytes[byte_off..byte_off + 5] != exp {
+                let mut dummy = 0u32;
+                let _ = VirtualProtect(qword_addr as *mut c_void, 8, old_prot, &mut dummy);
+                return false;
+            }
+        }
+        cur_bytes[byte_off..byte_off + 5].copy_from_slice(bytes);
+        let new_q = u64::from_le_bytes(cur_bytes);
+        let swapped = slot
+            .compare_exchange(cur_q, new_q, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok();
+        let _ = FlushInstructionCache(GetCurrentProcess(), qword_addr as *const c_void, 8);
+        let mut dummy = 0u32;
+        let _ = VirtualProtect(qword_addr as *mut c_void, 8, old_prot, &mut dummy);
+        swapped
+    };
+    ok
 }
 
 fn install_e8_hook(base: usize) -> bool {
@@ -1070,7 +1121,8 @@ fn install_vtable_hook(base: usize) {
         return;
     }
     let expected = base + RVA_MINIMAP_TICK_ORIG;
-    let orig_to_save = if cur >= base && cur < base.saturating_add(GAME_IMAGE_SPAN) && rc.is_readable(cur, 16) {
+    // Chain to any valid readable existing hook (even outside game image) for multi-mod compatibility
+    let orig_to_save = if is_canon_ptr(cur) && rc.is_readable(cur, 16) {
         cur
     } else {
         expected
@@ -1079,7 +1131,7 @@ fn install_vtable_hook(base: usize) {
     let mut old_prot = 0u32;
     unsafe {
         if VirtualProtect(slot_addr as *mut c_void, 8, PAGE_READWRITE, &mut old_prot) != 0 {
-            *(slot_addr as *mut usize) = hook_addr;
+            (&*(slot_addr as *const AtomicUsize)).store(hook_addr, Ordering::SeqCst);
             let mut tmp = 0u32;
             VirtualProtect(slot_addr as *mut c_void, 8, old_prot, &mut tmp);
             HOOK_VT_OK.store(true, Ordering::Release);
@@ -1106,11 +1158,28 @@ pub fn install_hooks(base: usize) {
     SPOOFED_2F8.store(false, Ordering::Release);
 
     let e8_ok = install_e8_hook(base);
+    if !e8_ok {
+        crate::log_line("[SPEEDO] Aborting vtable hook because 0x00B8404A E8 hook failed");
+        return;
+    }
     install_vtable_hook(base);
     crate::log_line(&format!(
         "[SPEEDO] Hooks active (vt_c8={}, e8_00B8404A={e8_ok})",
         HOOK_VT_OK.load(Ordering::Acquire)
     ));
+}
+
+pub fn disarm_cave_on_exit() {
+    HUD_OK.store(false, Ordering::Release);
+    let cave = CAVE_ADDR.swap(0, Ordering::AcqRel);
+    if is_canon_ptr(cave) {
+        let mut rc = RegionCache::<4>::new();
+        if rc.is_readable(cave + OFF_CAVE_CB, 8) {
+            unsafe {
+                (&*((cave + OFF_CAVE_CB) as *const AtomicUsize)).store(0, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 pub fn restore_hooks(allow_frame_drain: bool) {
@@ -1153,7 +1222,7 @@ pub fn restore_hooks(allow_frame_drain: bool) {
             let mut old_prot = 0u32;
             unsafe {
                 if VirtualProtect(slot_addr as *mut c_void, 8, PAGE_READWRITE, &mut old_prot) != 0 {
-                    *(slot_addr as *mut usize) = orig;
+                    (&*(slot_addr as *const AtomicUsize)).store(orig, Ordering::SeqCst);
                     let mut tmp = 0u32;
                     VirtualProtect(slot_addr as *mut c_void, 8, old_prot, &mut tmp);
                 }
@@ -1169,7 +1238,7 @@ pub fn restore_hooks(allow_frame_drain: bool) {
             unsafe { Sleep(1) };
         }
         let cave = CAVE_ADDR.swap(0, Ordering::AcqRel);
-        if is_canon_ptr(cave) {
+        if is_canon_ptr(cave) && IN_FLIGHT.load(Ordering::Acquire) == 0 {
             unsafe {
                 Sleep(15);
                 let _ = VirtualFree(cave as *mut c_void, 0, MEM_RELEASE);
@@ -1180,7 +1249,6 @@ pub fn restore_hooks(allow_frame_drain: bool) {
     }
 
     ORIG_VT_C8.store(0, Ordering::Release);
-    C_MINIMAP_PTR.store(0, Ordering::Release);
     WAS_OWNED.store(false, Ordering::Release);
     LAST_SENT_KEY.store(u32::MAX, Ordering::Release);
 }
@@ -1198,13 +1266,10 @@ fn refresh_game_time_pause(base: usize, rc: &mut RegionCache<16>, now_wall: u64)
     let prev = LAST_GTIME_MS.swap(gt, Ordering::Relaxed);
     if gt != prev && gt != 0 {
         LAST_GTIME_ADV_WALL_MS.store(now_wall, Ordering::Relaxed);
-        GAME_TIME_PAUSED.store(false, Ordering::Release);
         false
     } else {
         let last_adv = LAST_GTIME_ADV_WALL_MS.load(Ordering::Relaxed);
-        let paused = last_adv != 0 && now_wall.saturating_sub(last_adv) >= 240;
-        GAME_TIME_PAUSED.store(paused, Ordering::Release);
-        paused
+        last_adv != 0 && now_wall.saturating_sub(last_adv) >= 240
     }
 }
 
