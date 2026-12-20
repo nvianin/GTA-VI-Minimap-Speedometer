@@ -174,7 +174,7 @@ fn find_game_image_base() -> (usize, usize) {
 
 unsafe extern "system" fn worker_main(_param: *mut c_void) -> u32 {
     init_log_file();
-    log_line("[SPEEDO] Standalone 100% Native RetainedUI speedometer v1.0.2 initializing...");
+    log_line("[SPEEDO] Standalone 100% Native RetainedUI speedometer v1.0.2-perffix3 initializing...");
 
     let mut base = 0usize;
     let mut img_size = 0usize;
@@ -201,13 +201,38 @@ unsafe extern "system" fn worker_main(_param: *mut c_void) -> u32 {
     telemetry::set_game_image_size(img_size);
     let n_nat = telemetry::init_natives(base);
     log_line(&format!("[SPEEDO] Resolved {n_nat} native handlers via .pdata"));
+    if telemetry::install_probe_handler() {
+        log_line("[SPEEDO] Fault-safe probe active: no VirtualQuery during gameplay");
+    } else {
+        log_line("[SPEEDO] Probe handler unavailable; falling back to background region snapshot");
+    }
     telemetry::install_hooks(base);
 
+    let _ = telemetry::take_perf_snapshot();
+    let mut ticks = 0u32;
     while !SHUTDOWN.load(Ordering::Acquire) {
-        unsafe { Sleep(50) };
+        unsafe { Sleep(25) };
+        ticks += 1;
+        // Background region validation: new addresses every 25 ms, full re-check every 500 ms.
+        if !telemetry::probe_active() {
+            telemetry::refresh_regions(ticks % 20 == 0);
+        }
+        if ticks >= 400 {
+            ticks = 0;
+            let (frames, avg_us, vq) = telemetry::take_perf_snapshot();
+            if frames > 0 {
+                log_line(&format!(
+                    "[PERF] last 10s: {frames} minimap ticks, mod cost {avg_us:.1} us/tick, {vq} VirtualQuery calls, {} probe faults, {} snapshot misses",
+                    telemetry::take_probe_faults(),
+                    telemetry::take_snapshot_misses()
+                ));
+                let _ = telemetry::take_prof_lines();
+            }
+        }
     }
 
     telemetry::restore_hooks(true);
+    telemetry::remove_probe_handler();
     log_line("[SPEEDO] Shutdown complete");
     WORKER_DONE.store(true, Ordering::Release);
     0

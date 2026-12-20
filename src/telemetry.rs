@@ -3,6 +3,7 @@
 //!
 //! Zero Win32 overlay windows, zero GDI/DirectWrite, zero `Segoe UI`.
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -150,25 +151,73 @@ unsafe extern "system" {
     fn FlushInstructionCache(proc: *mut c_void, base: *const c_void, size: usize) -> i32;
     fn GetTickCount64() -> u64;
     fn Sleep(ms: u32);
+    fn QueryPerformanceCounter(lp: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(lp: *mut i64) -> i32;
+    fn AddVectoredExceptionHandler(first: u32, handler: VehHandler) -> *mut c_void;
+    fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
 }
 
 // =========================================================================
 // 3. SAFE MEMORY REGION CACHE (ZERO `thread_local!`, ZERO PER-FRAME SYSCALLS)
 // =========================================================================
 
+// PERF FIX: the original created a fresh cache on every hook call, so every
+// readability check became a `VirtualQuery` syscall (~30-40 per frame on the
+// game thread). `VirtualQuery` takes the process address-space lock and is
+// especially slow under Wine/Proton. The hot paths now share ONE cache that
+// persists across frames, caches unreadable windows too, and is flushed every
+// `HOT_CACHE_TTL_MS` so freed memory is still noticed quickly.
+
 pub(crate) struct RegionCache<const N: usize> {
-    slots: [(usize, usize); N],
+    slots: [(usize, usize, bool); N],
     len: usize,
     next: usize,
+    stamp_ms: u64,
+    /// true: calls VirtualQuery directly (init only). false: game-thread mode,
+    /// answers come only from the background-maintained region snapshot.
+    live: bool,
 }
+
+static VQ_CALLS: AtomicU64 = AtomicU64::new(0);
 
 impl<const N: usize> RegionCache<N> {
     #[inline]
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            slots: [(0, 0); N],
+            slots: [(0, 0, false); N],
             len: 0,
             next: 0,
+            stamp_ms: 0,
+            live: true,
+        }
+    }
+
+    #[inline]
+    const fn new_snapshot() -> Self {
+        let mut c = Self::new();
+        c.live = false;
+        c
+    }
+
+    #[inline]
+    fn lookup(&self, addr: usize) -> Option<(usize, usize, bool)> {
+        if self.live { query_region(addr) } else { snapshot_region(addr) }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, b: usize, e: usize, ok: bool) {
+        if self.len < N {
+            self.slots[self.len] = (b, e, ok);
+            self.len += 1;
+        } else {
+            self.slots[self.next] = (b, e, ok);
+            self.next = (self.next + 1) % N;
         }
     }
 
@@ -180,33 +229,52 @@ impl<const N: usize> RegionCache<N> {
         let Some(req_end) = addr.checked_add(size) else {
             return false;
         };
-        for &(b, e) in &self.slots[..self.len] {
-            if addr >= b && req_end <= e {
+        if !self.live && PROBE_OK.load(Ordering::Relaxed) {
+            // Recently-faulted pages are remembered (until the 250 ms flush) so a
+            // persistently bad pointer doesn't take an exception every frame.
+            for &(b, e, ok) in &self.slots[..self.len] {
+                if !ok && addr >= b && addr < e {
+                    return false;
+                }
+            }
+            if probe_range(addr, req_end) {
                 return true;
             }
+            let pg = addr & !0xFFF;
+            self.push(pg, pg + 0x1000, false);
+            return false;
         }
-        let Some((b, e)) = query_readable_region(addr) else {
+        for &(b, e, ok) in &self.slots[..self.len] {
+            if addr >= b && addr < e {
+                if !ok {
+                    return false;
+                }
+                if req_end <= e {
+                    return true;
+                }
+            }
+        }
+        let Some((b, e, readable)) = self.lookup(addr) else {
             return false;
         };
+        let cb = b.max(addr & !0xFFFF);
+        if !readable {
+            let ce = e.min(cb.saturating_add(0x10000)).max(addr + 1);
+            self.push(cb, ce, false);
+            return false;
+        }
         if req_end <= e {
-            let cb = b.max(addr & !0xFFFF);
             let ce = e.min(cb.saturating_add(0x10000).max(req_end));
-            if self.len < N {
-                self.slots[self.len] = (cb, ce);
-                self.len += 1;
-            } else {
-                self.slots[self.next] = (cb, ce);
-                self.next = (self.next + 1) % N;
-            }
+            self.push(cb, ce, true);
             return true;
         }
         // Multi-region span (e.g. `.text` split by another mod's VirtualProtect page): walk adjacent regions
         let mut cur = e;
         while cur < req_end {
-            let Some((_, next_e)) = query_readable_region(cur) else {
+            let Some((_, next_e, ok)) = self.lookup(cur) else {
                 return false;
             };
-            if next_e <= cur {
+            if !ok || next_e <= cur {
                 return false;
             }
             cur = next_e;
@@ -215,10 +283,332 @@ impl<const N: usize> RegionCache<N> {
     }
 }
 
-fn query_readable_region(addr: usize) -> Option<(usize, usize)> {
+const HOT_N: usize = 64;
+const HOT_CACHE_TTL_MS: u64 = 250;
+type HotCache = RegionCache<HOT_N>;
+
+struct SharedHotCache {
+    lock: AtomicBool,
+    cache: UnsafeCell<HotCache>,
+}
+unsafe impl Sync for SharedHotCache {}
+
+static HOT_CACHE: SharedHotCache = SharedHotCache {
+    lock: AtomicBool::new(false),
+    cache: UnsafeCell::new(HotCache::new_snapshot()),
+};
+
+/// Runs `f` with the shared persistent cache. If another thread (or a nested
+/// call) holds it, falls back to a throwaway local cache, which is always safe.
+#[inline]
+fn with_hot_cache<R>(f: impl FnOnce(&mut HotCache) -> R) -> R {
+    if HOT_CACHE
+        .lock
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        let c = unsafe { &mut *HOT_CACHE.cache.get() };
+        let now = unsafe { GetTickCount64() };
+        if now.wrapping_sub(c.stamp_ms) >= HOT_CACHE_TTL_MS {
+            c.clear();
+            c.stamp_ms = now;
+        }
+        let r = f(c);
+        HOT_CACHE.lock.store(false, Ordering::Release);
+        r
+    } else {
+        let mut local = HotCache::new_snapshot();
+        f(&mut local)
+    }
+}
+
+
+
+// ---- PERF FIX v3: fault-safe probing, zero VirtualQuery during gameplay ----
+// VirtualQuery takes Wine's process-wide memory lock (~2 ms per call under
+// Proton), which stalls game threads even when called from our own thread.
+// Instead, readability is tested by touching one byte per page with a single
+// instruction; a vectored exception handler that only reacts to faults at that
+// exact instruction turns an access violation into "not readable".
+
+type VehHandler = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
+#[repr(C)]
+struct ExceptionPointers {
+    record: *mut u32,     // EXCEPTION_RECORD*, ExceptionCode at +0
+    context: *mut u8,     // CONTEXT*
+}
+
+const CTX_RIP: usize = 0xF8;
+const EXC_ACCESS_VIOLATION: u32 = 0xC000_0005;
+const EXC_GUARD_PAGE: u32 = 0x8000_0001;
+const EXC_IN_PAGE_ERROR: u32 = 0xC000_0006;
+
+std::arch::global_asm!(
+    ".section .text",
+    ".p2align 4",
+    ".globl spd_probe_byte",
+    ".globl spd_probe_insn",
+    ".globl spd_probe_fail",
+    "spd_probe_byte:",
+    "    xor eax, eax",
+    "spd_probe_insn:",
+    "    movzx edx, byte ptr [rcx]",
+    "    mov eax, 1",
+    "spd_probe_fail:",
+    "    ret",
+);
+
+unsafe extern "C" {
+    fn spd_probe_byte(addr: usize) -> u32;
+    static spd_probe_insn: u8;
+    static spd_probe_fail: u8;
+}
+
+static PROBE_OK: AtomicBool = AtomicBool::new(false);
+static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static PROBE_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "system" fn spd_veh(ep: *mut ExceptionPointers) -> i32 {
+    unsafe {
+        if ep.is_null() || (*ep).record.is_null() || (*ep).context.is_null() {
+            return 0;
+        }
+        let code = *(*ep).record;
+        if code != EXC_ACCESS_VIOLATION && code != EXC_GUARD_PAGE && code != EXC_IN_PAGE_ERROR {
+            return 0;
+        }
+        let rip = (*ep).context.add(CTX_RIP) as *mut u64;
+        if *rip as usize != (&raw const spd_probe_insn) as usize {
+            return 0; // not ours: let the game / other handlers deal with it
+        }
+        *rip = (&raw const spd_probe_fail) as usize as u64; // eax is already 0
+        PROBE_FAULTS.fetch_add(1, Ordering::Relaxed);
+        -1 // EXCEPTION_CONTINUE_EXECUTION
+    }
+}
+
+pub fn install_probe_handler() -> bool {
+    if PROBE_OK.load(Ordering::Acquire) {
+        return true;
+    }
+    let h = unsafe { AddVectoredExceptionHandler(1, spd_veh) };
+    if h.is_null() {
+        return false;
+    }
+    VEH_HANDLE.store(h as usize, Ordering::Release);
+    // Self-test: a known-unmapped address must report 0, a known-good one 1.
+    let good = 0u64;
+    let ok_good = unsafe { spd_probe_byte(&good as *const u64 as usize) } == 1;
+    let ok_bad = unsafe { spd_probe_byte(0x1000) } == 0;
+    if ok_good && ok_bad {
+        PROBE_OK.store(true, Ordering::Release);
+        true
+    } else {
+        unsafe { RemoveVectoredExceptionHandler(h) };
+        VEH_HANDLE.store(0, Ordering::Release);
+        false
+    }
+}
+
+pub fn remove_probe_handler() {
+    PROBE_OK.store(false, Ordering::Release);
+    let h = VEH_HANDLE.swap(0, Ordering::AcqRel);
+    if h != 0 {
+        unsafe { RemoveVectoredExceptionHandler(h as *mut c_void) };
+    }
+}
+
+pub fn probe_active() -> bool {
+    PROBE_OK.load(Ordering::Acquire)
+}
+
+pub fn take_probe_faults() -> u64 {
+    PROBE_FAULTS.swap(0, Ordering::Relaxed)
+}
+
+/// Touches the first byte and every page boundary in [addr, req_end).
+#[inline]
+fn probe_range(addr: usize, req_end: usize) -> bool {
+    if unsafe { spd_probe_byte(addr) } == 0 {
+        return false;
+    }
+    let mut p = (addr & !0xFFF) + 0x1000;
+    while p < req_end {
+        if unsafe { spd_probe_byte(p) } == 0 {
+            return false;
+        }
+        p += 0x1000;
+    }
+    true
+}
+
+// ---- PERF FIX v2 (fallback only if the probe handler can't be installed): VirtualQuery never runs on the game thread ----
+// Under Proton each VirtualQuery measured ~2 ms (and growing) on the game
+// thread. The game thread now only looks addresses up in a snapshot of memory
+// regions. Unknown addresses are reported unreadable for that frame and queued;
+// the mod's worker thread queries them (and re-validates every known region
+// twice a second) without blocking the game.
+
+const SNAP_N: usize = 128;
+const PENDING_N: usize = 64;
+const SNAP_EVICT_MS: u64 = 5000;
+
+#[derive(Clone, Copy)]
+struct SnapEntry {
+    b: usize,
+    e: usize,
+    ok: bool,
+    probe: usize,
+    last_used: u64,
+}
+const EMPTY_ENTRY: SnapEntry = SnapEntry { b: 0, e: 0, ok: false, probe: 0, last_used: 0 };
+
+struct Snap {
+    entries: [SnapEntry; SNAP_N],
+    len: usize,
+    pending: [usize; PENDING_N],
+    pending_len: usize,
+}
+
+struct SharedSnap {
+    lock: AtomicBool,
+    s: UnsafeCell<Snap>,
+}
+unsafe impl Sync for SharedSnap {}
+
+static SNAP: SharedSnap = SharedSnap {
+    lock: AtomicBool::new(false),
+    s: UnsafeCell::new(Snap {
+        entries: [EMPTY_ENTRY; SNAP_N],
+        len: 0,
+        pending: [0; PENDING_N],
+        pending_len: 0,
+    }),
+};
+static SNAP_MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn snap_try_lock(max_spins: u32) -> bool {
+    for _ in 0..max_spins {
+        if SNAP
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    false
+}
+
+#[inline]
+fn snap_unlock() {
+    SNAP.lock.store(false, Ordering::Release);
+}
+
+fn snapshot_region(addr: usize) -> Option<(usize, usize, bool)> {
+    if !snap_try_lock(20_000) {
+        return None;
+    }
+    let s = unsafe { &mut *SNAP.s.get() };
+    let now = unsafe { GetTickCount64() };
+    for en in &mut s.entries[..s.len] {
+        if addr >= en.b && addr < en.e {
+            en.last_used = now;
+            let r = Some((en.b, en.e, en.ok));
+            snap_unlock();
+            return r;
+        }
+    }
+    let page = addr & !0xFFF;
+    if s.pending_len < PENDING_N && !s.pending[..s.pending_len].contains(&page) {
+        s.pending[s.pending_len] = page;
+        s.pending_len += 1;
+    }
+    snap_unlock();
+    SNAP_MISSES.fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+/// Worker thread only. `full` = also re-validate every known region.
+pub fn refresh_regions(full: bool) {
+    let mut probes: Vec<(usize, u64)> = Vec::new();
+    let now = unsafe { GetTickCount64() };
+    if !snap_try_lock(u32::MAX) {
+        return;
+    }
+    {
+        let s = unsafe { &mut *SNAP.s.get() };
+        for &p in &s.pending[..s.pending_len] {
+            probes.push((p, now));
+        }
+        s.pending_len = 0;
+        if full {
+            for en in &s.entries[..s.len] {
+                if now.wrapping_sub(en.last_used) < SNAP_EVICT_MS {
+                    probes.push((en.probe, en.last_used));
+                }
+            }
+        }
+    }
+    snap_unlock();
+    if probes.is_empty() && !full {
+        return;
+    }
+
+    // Slow part, off the game thread, no lock held.
+    let mut results: Vec<SnapEntry> = Vec::with_capacity(probes.len());
+    for &(probe, last_used) in &probes {
+        if let Some((b, e, ok)) = query_region(probe) {
+            if results.iter().any(|r| probe >= r.b && probe < r.e) {
+                continue;
+            }
+            results.push(SnapEntry { b, e, ok, probe, last_used });
+        }
+    }
+
+    if !snap_try_lock(u32::MAX) {
+        return;
+    }
+    {
+        let s = unsafe { &mut *SNAP.s.get() };
+        if full {
+            s.len = 0;
+        }
+        for r in results {
+            if s.entries[..s.len].iter().any(|en| r.probe >= en.b && r.probe < en.e) {
+                continue;
+            }
+            if s.len < SNAP_N {
+                s.entries[s.len] = r;
+                s.len += 1;
+            } else {
+                // replace least recently used
+                let mut lru = 0usize;
+                for i in 1..s.len {
+                    if s.entries[i].last_used < s.entries[lru].last_used {
+                        lru = i;
+                    }
+                }
+                s.entries[lru] = r;
+            }
+        }
+    }
+    snap_unlock();
+}
+
+pub fn take_snapshot_misses() -> u64 {
+    SNAP_MISSES.swap(0, Ordering::Relaxed)
+}
+
+/// Returns (region_base, region_end, readable). `None` only if `VirtualQuery` fails.
+fn query_region(addr: usize) -> Option<(usize, usize, bool)> {
     if addr < 0x10000 || addr > 0x7FFF_FFFF_FFFF {
         return None;
     }
+    VQ_CALLS.fetch_add(1, Ordering::Relaxed);
     let mut mbi = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
     let got = unsafe {
         VirtualQuery(
@@ -232,15 +622,55 @@ fn query_readable_region(addr: usize) -> Option<(usize, usize)> {
     }
     let mbi = unsafe { mbi.assume_init() };
     const READABLE_MASK: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
-    if mbi.state != MEM_COMMIT
-        || (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
-        || (mbi.protect & READABLE_MASK) == 0
-    {
-        return None;
-    }
     let base = mbi.base_address as usize;
     let end = base.saturating_add(mbi.region_size);
-    Some((base, end))
+    if end <= addr {
+        return None;
+    }
+    let readable = mbi.state == MEM_COMMIT
+        && (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+        && (mbi.protect & READABLE_MASK) != 0;
+    Some((base, end, readable))
+}
+
+// ---- lightweight self-profiling (logged by the worker thread every 10 s) ----
+
+static QPC_FREQ: AtomicU64 = AtomicU64::new(0);
+static PERF_FRAMES: AtomicU64 = AtomicU64::new(0);
+static PERF_QPC_SUM: AtomicU64 = AtomicU64::new(0);
+static PERF_EXCL_QPC: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn qpc_now() -> u64 {
+    let mut v = 0i64;
+    unsafe { QueryPerformanceCounter(&mut v) };
+    v as u64
+}
+
+#[inline]
+fn qpc_freq() -> u64 {
+    let f = QPC_FREQ.load(Ordering::Relaxed);
+    if f != 0 {
+        return f;
+    }
+    let mut v = 0i64;
+    unsafe { QueryPerformanceFrequency(&mut v) };
+    let f = (v as u64).max(1);
+    QPC_FREQ.store(f, Ordering::Relaxed);
+    f
+}
+
+/// (frames, avg microseconds of mod work per frame, VirtualQuery calls) since last call.
+pub fn take_perf_snapshot() -> (u64, f64, u64) {
+    let frames = PERF_FRAMES.swap(0, Ordering::Relaxed);
+    let sum = PERF_QPC_SUM.swap(0, Ordering::Relaxed);
+    let vq = VQ_CALLS.swap(0, Ordering::Relaxed);
+    let avg_us = if frames == 0 {
+        0.0
+    } else {
+        (sum as f64) * 1_000_000.0 / (qpc_freq() as f64) / (frames as f64)
+    };
+    (frames, avg_us, vq)
 }
 
 #[inline]
@@ -256,6 +686,55 @@ fn is_valid_heap_ptr(ptr: usize, base: usize) -> bool {
 #[inline]
 fn is_valid_image_vtbl(vtbl: usize, base: usize) -> bool {
     vtbl >= base && vtbl < base.saturating_add(game_image_span()) && (vtbl & 7) == 0
+}
+
+
+// ---- DIAGNOSTIC: per-section timing (sum/count/max), logged every 10 s ----
+pub const PROF_NAMES: [&str; 19] = [
+    "pause/bigmap/hud/shop checks", "find_active_player_vehicle", "entity_to_guid(ped)",
+    "native IS_ENTITY_DEAD", "native IS_GAMEPLAY_CAM_RENDERING", "natives transition x5",
+    "native IS_RADAR_HIDDEN", "read_vehicle_speed", "game fn get_ped_vehicle_comp",
+    "game fn get_held_object", "resolve_pan_arrow", "game fn set_vp_altimeter_hidden(active)",
+    "arrow 153=0 + game fn set_visible(arrow,0)", "game fn set_widget_text", "game fn set_dm_show_altimeter(1)",
+    "game orig UpdateAltimeter", "game orig CMinimap tick (incl. nested)", "TOTAL tick_on_game_thread",
+    "TOTAL update_altimeter body",
+];
+static PROF_SUM: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static PROF_CNT: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static PROF_MAX: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+
+#[inline]
+fn prof_add(i: usize, dt: u64) {
+    PROF_SUM[i].fetch_add(dt, Ordering::Relaxed);
+    PROF_CNT[i].fetch_add(1, Ordering::Relaxed);
+    PROF_MAX[i].fetch_max(dt, Ordering::Relaxed);
+}
+
+macro_rules! prof {
+    ($i:expr, $e:expr) => {{
+        let __t = qpc_now();
+        let __r = $e;
+        prof_add($i, qpc_now().wrapping_sub(__t));
+        __r
+    }};
+}
+
+/// Lines of (name, calls, avg_us, max_us) since last call.
+pub fn take_prof_lines() -> Vec<String> {
+    let f = qpc_freq() as f64 / 1_000_000.0;
+    let mut out = Vec::new();
+    for i in 0..PROF_NAMES.len() {
+        let c = PROF_CNT[i].swap(0, Ordering::Relaxed);
+        let sm = PROF_SUM[i].swap(0, Ordering::Relaxed);
+        let mx = PROF_MAX[i].swap(0, Ordering::Relaxed);
+        if c > 0 {
+            out.push(format!(
+                "    {:<44} calls={:<6} avg={:>9.1}us max={:>9.1}us",
+                PROF_NAMES[i], c, sm as f64 / f / c as f64, mx as f64 / f
+            ));
+        }
+    }
+    out
 }
 
 // =========================================================================
@@ -290,6 +769,9 @@ static NATIVE_MAP: OnceLock<HashMap<u64, usize>> = OnceLock::new();
 
 pub fn init_natives(base: usize) -> usize {
     let map = NATIVE_MAP.get_or_init(|| scan_natives_pdata(base));
+    for (i, id) in HOT_NATIVES.iter().enumerate() {
+        HOT_NATIVE_PTRS[i].store(map.get(id).copied().unwrap_or(0), Ordering::Relaxed);
+    }
     map.len()
 }
 
@@ -426,8 +908,27 @@ fn scan_natives_pdata(base: usize) -> HashMap<u64, usize> {
     out
 }
 
+// PERF FIX: resolve the handful of natives we call each frame into a fixed
+// table once, instead of hashing into the 8k-entry HashMap on every call.
+const HOT_NATIVES: [u64; 9] = [
+    NATIVE_IS_ENTITY_DEAD,
+    NATIVE_IS_GAMEPLAY_CAM_RENDERING,
+    NATIVE_IS_SCREEN_FADED_OUT,
+    NATIVE_IS_SCREEN_FADING_IN,
+    NATIVE_IS_SCREEN_FADING_OUT,
+    NATIVE_IS_PLAYER_SWITCH_IN_PROGRESS,
+    NATIVE_GET_IS_LOADING_SCREEN_ACTIVE,
+    NATIVE_IS_RADAR_HIDDEN,
+    NATIVE_SHOULD_USE_METRIC,
+];
+static HOT_NATIVE_PTRS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+
 #[inline]
 fn native_handler(id: u64) -> Option<NativeHandler> {
+    if let Some(i) = HOT_NATIVES.iter().position(|&h| h == id) {
+        let p = HOT_NATIVE_PTRS[i].load(Ordering::Relaxed);
+        return if p == 0 { None } else { Some(unsafe { std::mem::transmute(p) }) };
+    }
     let ptr = *NATIVE_MAP.get()?.get(&id)?;
     if ptr == 0 {
         None
@@ -455,7 +956,7 @@ unsafe fn call_raw(id: u64, args: &[u64], retc: i32) -> Option<[u64; 4]> {
     Some(ret.0)
 }
 
-unsafe fn has_live_entity_vtable(entity_ptr: usize, rc: &mut RegionCache<16>) -> bool {
+unsafe fn has_live_entity_vtable(entity_ptr: usize, rc: &mut HotCache) -> bool {
     if !is_canon_ptr(entity_ptr) || !rc.is_readable(entity_ptr, 8) {
         return false;
     }
@@ -471,7 +972,7 @@ unsafe fn has_live_entity_vtable(entity_ptr: usize, rc: &mut RegionCache<16>) ->
 unsafe fn is_ped_pool_slot_active(
     base: usize,
     ped_ptr: usize,
-    rc: &mut RegionCache<16>,
+    rc: &mut HotCache,
 ) -> bool {
     if !rc.is_readable(base + RVA_PED_POOL, 8) {
         return true;
@@ -502,7 +1003,7 @@ unsafe fn is_ped_pool_slot_active(
 unsafe fn entity_to_guid(
     base: usize,
     entity_ptr: usize,
-    rc: &mut RegionCache<16>,
+    rc: &mut HotCache,
 ) -> ScriptEntity {
     if base < 0x10000 || entity_ptr < 0x10000 || !rc.is_readable(entity_ptr, 0xA0) {
         return ScriptEntity::default();
@@ -734,49 +1235,78 @@ fn format_speed_cstr(buf: &mut [u8; 24], spd_int: u32, is_metric: bool) {
 
 unsafe extern "C" fn hk_minimap_tick(cm: usize) {
     let _guard = InFlightGuard::enter();
-    let mut rc = RegionCache::<8>::new();
+    let t0 = qpc_now();
     let base = GAME_BASE.load(Ordering::Acquire);
 
-    if !crate::is_shutting_down() && is_canon_ptr(base) {
-        unsafe { tick_on_game_thread(base) };
-    }
-
     let orig = ORIG_VT_C8.load(Ordering::Acquire);
-    if !is_canon_ptr(orig) {
+    // Some((spoofed, saved_2f8)) => run the spoof path; None => plain passthrough.
+    let plan: Option<Option<(bool, u8)>> = with_hot_cache(|rc| {
+        if !crate::is_shutting_down() && is_canon_ptr(base) {
+            prof!(17, unsafe { tick_on_game_thread(base, rc) });
+        }
+        if !is_canon_ptr(orig) {
+            return None;
+        }
+        let e8_ready =
+            E8_PATCHED.load(Ordering::Acquire) && CAVE_ADDR.load(Ordering::Acquire) != 0;
+        if !e8_ready
+            || !is_canon_ptr(base)
+            || !is_canon_ptr(cm)
+            || !rc.is_readable(cm + OFF_CMINIMAP_ALT_ENABLED, 1)
+        {
+            return Some(None);
+        }
+        let want_speedo = compute_want_speedo(base, rc);
+        let need_cleanup = !want_speedo && WAS_OWNED.load(Ordering::Acquire);
+        let saved_2f8 = unsafe { *((cm + OFF_CMINIMAP_ALT_ENABLED) as *const u8) };
+        let spoofed = (want_speedo || need_cleanup) && saved_2f8 == 0;
+        Some(Some((spoofed, saved_2f8)))
+    });
+    PERF_QPC_SUM.fetch_add(qpc_now().wrapping_sub(t0), Ordering::Relaxed);
+    PERF_FRAMES.fetch_add(1, Ordering::Relaxed);
+
+    let Some(plan) = plan else {
         return;
-    }
+    };
     let orig_fn: MinimapFn = unsafe { std::mem::transmute(orig) };
-
-    let e8_ready = E8_PATCHED.load(Ordering::Acquire) && CAVE_ADDR.load(Ordering::Acquire) != 0;
-    if !e8_ready
-        || !is_canon_ptr(base)
-        || !is_canon_ptr(cm)
-        || !rc.is_readable(cm + OFF_CMINIMAP_ALT_ENABLED, 1)
-    {
-        unsafe { orig_fn(cm) };
+    let Some((spoofed, saved_2f8)) = plan else {
+        prof!(16, unsafe { orig_fn(cm) });
         return;
-    }
-
-    let want_speedo = compute_want_speedo(base, &mut rc);
-    let need_cleanup = !want_speedo && WAS_OWNED.load(Ordering::Acquire);
-    let saved_2f8 = unsafe { *((cm + OFF_CMINIMAP_ALT_ENABLED) as *const u8) };
-    let spoofed = (want_speedo || need_cleanup) && saved_2f8 == 0;
+    };
 
     if spoofed {
         unsafe { *((cm + OFF_CMINIMAP_ALT_ENABLED) as *mut u8) = 1 };
     }
     SPOOFED_2F8.store(spoofed, Ordering::Release);
 
-    unsafe { orig_fn(cm) };
+    prof!(16, unsafe { orig_fn(cm) });
 
     SPOOFED_2F8.store(false, Ordering::Release);
-    if spoofed && rc.is_readable(cm + OFF_CMINIMAP_ALT_ENABLED, 1) {
+    if spoofed && with_hot_cache(|rc| rc.is_readable(cm + OFF_CMINIMAP_ALT_ENABLED, 1)) {
         unsafe { *((cm + OFF_CMINIMAP_ALT_ENABLED) as *mut u8) = saved_2f8 };
     }
 }
 
+#[inline]
+unsafe fn call_orig_alt_timed(f: MinimapFn, cm: usize) {
+    let t = qpc_now();
+    unsafe { f(cm) };
+    let dt = qpc_now().wrapping_sub(t);
+    prof_add(15, dt);
+    PERF_EXCL_QPC.fetch_add(dt, Ordering::Relaxed);
+}
+
 unsafe extern "C" fn hk_update_altimeter(cm: usize) {
     let _guard = InFlightGuard::enter();
+    let t0 = qpc_now();
+    let excl0 = PERF_EXCL_QPC.load(Ordering::Relaxed);
+    prof!(18, with_hot_cache(|rc| unsafe { update_altimeter_body(cm, rc) }));
+    let excl = PERF_EXCL_QPC.load(Ordering::Relaxed).wrapping_sub(excl0);
+    let own = qpc_now().wrapping_sub(t0).saturating_sub(excl);
+    PERF_QPC_SUM.fetch_add(own, Ordering::Relaxed);
+}
+
+unsafe fn update_altimeter_body(cm: usize, rc: &mut HotCache) {
     let base = GAME_BASE.load(Ordering::Acquire);
     if !is_canon_ptr(base) {
         return;
@@ -784,7 +1314,6 @@ unsafe extern "C" fn hk_update_altimeter(cm: usize) {
     let orig_alt_addr = base + RVA_MINIMAP_UPDATE_ALT_ORIG;
     let orig_alt: MinimapFn = unsafe { std::mem::transmute(orig_alt_addr) };
 
-    let mut rc = RegionCache::<8>::new();
     let true_2f8 = if SPOOFED_2F8.load(Ordering::Acquire) {
         0u8
     } else if is_canon_ptr(cm) && rc.is_readable(cm + OFF_CMINIMAP_ALT_ENABLED, 1) {
@@ -795,14 +1324,14 @@ unsafe extern "C" fn hk_update_altimeter(cm: usize) {
 
     if crate::is_shutting_down() && !WAS_OWNED.load(Ordering::Acquire) {
         if true_2f8 != 0 {
-            unsafe { orig_alt(cm) };
+            unsafe { call_orig_alt_timed(orig_alt, cm) };
         }
         return;
     }
 
     if !is_canon_ptr(cm) || !rc.is_readable(cm, 0x300) {
         if true_2f8 != 0 {
-            unsafe { orig_alt(cm) };
+            unsafe { call_orig_alt_timed(orig_alt, cm) };
         }
         return;
     }
@@ -815,7 +1344,7 @@ unsafe extern "C" fn hk_update_altimeter(cm: usize) {
         || !rc.is_readable(txt_alt + OFF_WIDGET_PARENT, 8)
     {
         if true_2f8 != 0 {
-            unsafe { orig_alt(cm) };
+            unsafe { call_orig_alt_timed(orig_alt, cm) };
         } else if is_canon_ptr(vp) && rc.is_readable(vp + OFF_VP_ALT_HIDDEN, 1) {
             let set_vp_hidden: unsafe extern "C" fn(usize, u8) =
                 unsafe { std::mem::transmute(base + RVA_SET_VP_ALTIMETER_HIDDEN) };
@@ -838,7 +1367,7 @@ unsafe extern "C" fn hk_update_altimeter(cm: usize) {
     let set_vis: unsafe extern "C" fn(usize, u8) =
         unsafe { std::mem::transmute(base + RVA_SET_WIDGET_VISIBLE) };
 
-    let arrow_pair = unsafe { resolve_pan_arrow(txt_alt, &mut rc) };
+    let arrow_pair = prof!(10, unsafe { resolve_pan_arrow(txt_alt, rc) });
     if let Some((sp, arrow)) = arrow_pair {
         let prev_txt = LAST_BOUND_TXT.swap(txt_alt, Ordering::AcqRel);
         let prev_arrow = LAST_BOUND_ARROW.swap(arrow, Ordering::AcqRel);
@@ -858,18 +1387,18 @@ unsafe extern "C" fn hk_update_altimeter(cm: usize) {
         ));
     }
 
-    let active = compute_want_speedo(base, &mut rc);
+    let active = compute_want_speedo(base, rc);
     if active {
-        unsafe { set_vp_hidden(vp, 1) };
+        prof!(11, unsafe { set_vp_hidden(vp, 1) });
 
         if let Some((_, arrow)) = arrow_pair {
-            unsafe {
+            prof!(12, unsafe {
                 *((arrow + OFF_WIDGET_153) as *mut u8) = 0;
                 set_vis(arrow, 0);
-            }
+            });
         }
 
-        let is_metric = unsafe { read_is_metric_fast(base, &mut rc) };
+        let is_metric = unsafe { read_is_metric_fast(base, rc) };
         let speed_mps = f32::from_bits(SPEED_MPS_BITS.load(Ordering::Acquire));
         let speed_mps = if speed_mps.is_finite() && speed_mps >= REST_DEADZONE_MPS {
             speed_mps
@@ -889,14 +1418,14 @@ unsafe extern "C" fn hk_update_altimeter(cm: usize) {
         if LAST_SENT_KEY.load(Ordering::Acquire) != key || dirty_2fe || !was_owned {
             let mut buf = [0u8; 24];
             format_speed_cstr(&mut buf, spd_int, is_metric);
-            unsafe {
+            prof!(13, unsafe {
                 set_text(txt_alt, buf.as_ptr());
                 *((cm + OFF_CMINIMAP_ALT_DIRTY) as *mut u8) = 0;
-            }
+            });
             LAST_SENT_KEY.store(key, Ordering::Release);
         }
 
-        unsafe { set_dm_show(cm + OFF_CMINIMAP_SHOW_ALT_DM, 1, 0) };
+        prof!(14, unsafe { set_dm_show(cm + OFF_CMINIMAP_SHOW_ALT_DM, 1, 0) });
         WAS_OWNED.store(true, Ordering::Release);
     } else {
         let was_owned = WAS_OWNED.swap(false, Ordering::AcqRel);
@@ -926,7 +1455,7 @@ unsafe extern "C" fn hk_update_altimeter(cm: usize) {
                 set_dm_show(cm + OFF_CMINIMAP_SHOW_ALT_DM, 0, 0);
             }
         } else {
-            unsafe { orig_alt(cm) };
+            unsafe { call_orig_alt_timed(orig_alt, cm) };
         }
     }
 }
@@ -1271,7 +1800,7 @@ pub fn restore_hooks(allow_frame_drain: bool) {
 // 6. GAME-THREAD TELEMETRY & AUTHENTIC VISIBILITY GATING
 // =========================================================================
 
-fn refresh_game_time_pause(base: usize, rc: &mut RegionCache<16>, now_wall: u64) -> bool {
+fn refresh_game_time_pause(base: usize, rc: &mut HotCache, now_wall: u64) -> bool {
     let gt = if rc.is_readable(base + RVA_GAME_TIME_MS, 4) {
         unsafe { *((base + RVA_GAME_TIME_MS) as *const u32) }
     } else {
@@ -1288,7 +1817,7 @@ fn refresh_game_time_pause(base: usize, rc: &mut RegionCache<16>, now_wall: u64)
 }
 
 #[inline]
-fn is_paused_memory(base: usize, rc: &mut RegionCache<16>) -> bool {
+fn is_paused_memory(base: usize, rc: &mut HotCache) -> bool {
     if rc.is_readable(base + RVA_PAUSE_STATE_A, 8) {
         let p = unsafe { *((base + RVA_PAUSE_STATE_A) as *const usize) };
         if is_canon_ptr(p)
@@ -1311,7 +1840,7 @@ fn is_paused_memory(base: usize, rc: &mut RegionCache<16>) -> bool {
 }
 
 #[inline]
-fn is_bigmap_open(base: usize, rc: &mut RegionCache<16>) -> bool {
+fn is_bigmap_open(base: usize, rc: &mut HotCache) -> bool {
     if !rc.is_readable(base + RVA_BIGMAP_STATE, 8) {
         return false;
     }
@@ -1323,7 +1852,7 @@ fn is_bigmap_open(base: usize, rc: &mut RegionCache<16>) -> bool {
 }
 
 #[inline]
-fn is_hud_hidden_globally(base: usize, rc: &mut RegionCache<16>) -> bool {
+fn is_hud_hidden_globally(base: usize, rc: &mut HotCache) -> bool {
     if rc.is_readable(base + RVA_IS_HUD_HIDDEN, 1)
         && unsafe { *((base + RVA_IS_HUD_HIDDEN) as *const u8) } != 0
     {
@@ -1339,7 +1868,7 @@ fn is_hud_hidden_globally(base: usize, rc: &mut RegionCache<16>) -> bool {
     false
 }
 
-fn is_shop_menu_open(base: usize, rc: &mut RegionCache<16>) -> bool {
+fn is_shop_menu_open(base: usize, rc: &mut HotCache) -> bool {
     if !rc.is_readable(base + RVA_UI_HUD_MGR, 8) {
         return false;
     }
@@ -1391,7 +1920,7 @@ fn is_shop_menu_open(base: usize, rc: &mut RegionCache<16>) -> bool {
 unsafe fn find_active_player_vehicle(
     base: usize,
     ped: usize,
-    rc: &mut RegionCache<16>,
+    rc: &mut HotCache,
 ) -> (usize, bool) {
     let g_veh = if rc.is_readable(base + RVA_G_PLAYER_VEHICLE, 8) {
         let vg = unsafe { *((base + RVA_G_PLAYER_VEHICLE) as *const usize) };
@@ -1410,7 +1939,7 @@ unsafe fn find_active_player_vehicle(
 
     let get_vc: unsafe extern "C" fn(u32) -> usize =
         unsafe { std::mem::transmute(base + RVA_GET_PED_VEHICLE_COMP) };
-    let comp = unsafe { get_vc(ped_handle) };
+    let comp = prof!(8, unsafe { get_vc(ped_handle) });
     if is_canon_ptr(comp) && rc.is_readable(comp, 0x8A0) {
         let flags = unsafe { *((comp + 0x10) as *const u8) };
         if (flags & 0x20) != 0 {
@@ -1430,14 +1959,14 @@ unsafe fn find_active_player_vehicle(
 
     let get_held: unsafe extern "C" fn(u32) -> usize =
         unsafe { std::mem::transmute(base + RVA_GET_HELD_OBJECT) };
-    let held = unsafe { get_held(ped_handle) };
+    let held = prof!(9, unsafe { get_held(ped_handle) });
     if is_valid_vehicle_ptr(held, rc) {
         return (held, held != g_veh);
     }
     (0, false)
 }
 
-unsafe fn read_vehicle_speed_mps(veh: usize, rc: &mut RegionCache<16>) -> Option<f32> {
+unsafe fn read_vehicle_speed_mps(veh: usize, rc: &mut HotCache) -> Option<f32> {
     if !rc.is_readable(veh + 0x38, 8) {
         return None;
     }
@@ -1474,18 +2003,28 @@ unsafe fn read_vehicle_speed_mps(veh: usize, rc: &mut RegionCache<16>) -> Option
     }
 }
 
-unsafe fn tick_on_game_thread(base: usize) {
+static LAST_TICK_QPC: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn tick_on_game_thread(base: usize, rc: &mut HotCache) {
+    // PERF FIX: run the full telemetry pass at most ~125 times/s, even if the
+    // minimap tick fires more often (high refresh rates / multiple calls per frame).
+    let now_q = qpc_now();
+    let min_dt = qpc_freq() / 125;
+    if now_q.wrapping_sub(LAST_TICK_QPC.load(Ordering::Relaxed)) < min_dt {
+        return;
+    }
+    LAST_TICK_QPC.store(now_q, Ordering::Relaxed);
+
     let now_wall = unsafe { GetTickCount64() };
     LAST_MAIN_TICK_MS.store(now_wall, Ordering::Release);
 
-    let mut rc = RegionCache::<16>::new();
-    let time_paused = refresh_game_time_pause(base, &mut rc, now_wall);
+    let time_paused = refresh_game_time_pause(base, rc, now_wall);
 
-    if time_paused
-        || is_paused_memory(base, &mut rc)
-        || is_bigmap_open(base, &mut rc)
-        || is_hud_hidden_globally(base, &mut rc)
-        || is_shop_menu_open(base, &mut rc)
+    if prof!(0, time_paused
+        || is_paused_memory(base, rc)
+        || is_bigmap_open(base, rc)
+        || is_hud_hidden_globally(base, rc)
+        || is_shop_menu_open(base, rc))
     {
         HUD_OK.store(false, Ordering::Release);
         return;
@@ -1496,27 +2035,27 @@ unsafe fn tick_on_game_thread(base: usize) {
         return;
     }
     let ped = unsafe { *((base + RVA_LOCAL_PLAYER_PED_PTR) as *const usize) };
-    let (veh, used_held) = unsafe { find_active_player_vehicle(base, ped, &mut rc) };
+    let (veh, used_held) = prof!(1, unsafe { find_active_player_vehicle(base, ped, rc) });
     if veh == 0 || unsafe { is_aircraft_veh(veh) } {
         USED_HELD_OBJ.store(false, Ordering::Release);
         HUD_OK.store(false, Ordering::Release);
         return;
     }
 
-    let ped_se = unsafe { entity_to_guid(base, ped, &mut rc) };
-    if !ped_se.valid() || unsafe { is_entity_dead(ped_se) } {
+    let ped_se = prof!(2, unsafe { entity_to_guid(base, ped, rc) });
+    if !ped_se.valid() || prof!(3, unsafe { is_entity_dead(ped_se) }) {
         HUD_OK.store(false, Ordering::Release);
         return;
     }
 
-    if !unsafe { is_gameplay_cam_rendering() } || unsafe { is_in_transition() } {
+    if !prof!(4, unsafe { is_gameplay_cam_rendering() }) || prof!(5, unsafe { is_in_transition() }) {
         HUD_OK.store(false, Ordering::Release);
         return;
     }
 
     let tick_n = TICK_COUNTER.fetch_add(1, Ordering::Relaxed);
     if tick_n % 4 == 0 {
-        if let Some(r) = unsafe { call_raw(NATIVE_IS_RADAR_HIDDEN, &[], 1) } {
+        if let Some(r) = prof!(6, unsafe { call_raw(NATIVE_IS_RADAR_HIDDEN, &[], 1) }) {
             RADAR_HIDDEN_CACHED.store((r[0] & 0xFF) != 0, Ordering::Release);
         }
     }
@@ -1539,7 +2078,7 @@ unsafe fn tick_on_game_thread(base: usize) {
         }
     }
 
-    let Some(speed_mps) = (unsafe { read_vehicle_speed_mps(veh, &mut rc) }) else {
+    let Some(speed_mps) = prof!(7, unsafe { read_vehicle_speed_mps(veh, rc) }) else {
         HUD_OK.store(false, Ordering::Release);
         return;
     };
