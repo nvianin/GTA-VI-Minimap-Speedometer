@@ -174,7 +174,7 @@ fn find_game_image_base() -> (usize, usize) {
 
 unsafe extern "system" fn worker_main(_param: *mut c_void) -> u32 {
     init_log_file();
-    log_line("[SPEEDO] Standalone 100% Native RetainedUI speedometer v1.0.2-perffix3 initializing...");
+    log_line("[SPEEDO] Standalone 100% Native RetainedUI speedometer v1.0.3 initializing...");
 
     let mut base = 0usize;
     let mut img_size = 0usize;
@@ -210,6 +210,7 @@ unsafe extern "system" fn worker_main(_param: *mut c_void) -> u32 {
 
     let _ = telemetry::take_perf_snapshot();
     let mut ticks = 0u32;
+    let mut perf_logged = false;
     while !SHUTDOWN.load(Ordering::Acquire) {
         unsafe { Sleep(25) };
         ticks += 1;
@@ -217,16 +218,17 @@ unsafe extern "system" fn worker_main(_param: *mut c_void) -> u32 {
         if !telemetry::probe_active() {
             telemetry::refresh_regions(ticks % 20 == 0);
         }
-        if ticks >= 400 {
+        if !perf_logged && ticks >= 400 {
             ticks = 0;
             let (frames, avg_us, vq) = telemetry::take_perf_snapshot();
             if frames > 0 {
                 log_line(&format!(
-                    "[PERF] last 10s: {frames} minimap ticks, mod cost {avg_us:.1} us/tick, {vq} VirtualQuery calls, {} probe faults, {} snapshot misses",
+                    "[PERF] initial 10s: {frames} minimap ticks, mod cost {avg_us:.1} us/tick, {vq} VirtualQuery calls, {} probe faults, {} snapshot misses",
                     telemetry::take_probe_faults(),
                     telemetry::take_snapshot_misses()
                 ));
                 let _ = telemetry::take_prof_lines();
+                perf_logged = true;
             }
         }
     }
